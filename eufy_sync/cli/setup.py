@@ -177,16 +177,12 @@ def _setup_strava(config_path: Path) -> None:
     user = config["users"][0]
     user_name = user.get("name", "default")
 
-    from eufy_sync.credentials import store_password
-    store_password(f"{user_name}:strava", strava_config["client_secret"])
+    print("Starting Strava authorization...")
 
-    # Only the public client id belongs in the YAML. Drop a secret an earlier
-    # version wrote there, or it would linger in plaintext beside the new one.
-    user["strava"] = {"client_id": strava_config["client_id"]}
-    shared._write_config(config_path, config)
-
-    print("Strava credentials saved. Starting authorization...")
-
+    # Authorize before saving anything. A rejected or failed grant must leave
+    # the existing connection as it was: replacing the client id and secret
+    # first would pair the new app's credentials with the old app's session,
+    # and a first-time add would be left configured without a session.
     from eufy_sync.config import StravaConfig
     from eufy_sync.strava_client import authorize_strava
     try:
@@ -196,8 +192,18 @@ def _setup_strava(config_path: Path) -> None:
         ))
     except (RuntimeError, OSError) as e:
         print(str(e))
+        print("Your existing Strava settings were not changed.")
         print("Retry with: eufy-sync --setup-strava")
         sys.exit(1)
+
+    from eufy_sync.credentials import store_password
+    store_password(f"{user_name}:strava", strava_config["client_secret"])
+
+    # Only the public client id belongs in the YAML. Drop a secret an earlier
+    # version wrote there, or it would linger in plaintext beside the new one.
+    user["strava"] = {"client_id": strava_config["client_id"]}
+    shared._write_config(config_path, config)
+
     print("Strava connected! Future syncs will update both targets.")
 
 

@@ -1915,3 +1915,116 @@ def test_update_password_keeps_earlier_updates_when_a_later_login_fails(tmp_path
     assert _stored("eufy")[0] == "new-eufy"
     assert _stored("garmin") == ("old-garmin", _OLD_GARMIN_TOKEN)
     assert "Already updated: Eufy" in capsys.readouterr().out
+
+
+# --- --setup-strava keeps the existing connection when the grant is rejected ---
+
+
+def _run_setup_strava_cli(config_path, client_id, client_secret, token_body, pages=None):
+    """Run `eufy-sync --setup-strava` end to end. The browser follows the
+    callback, and Strava's token exchange returns ``token_body``. The page
+    the browser receives is appended to ``pages``."""
+    import threading
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    import httpx
+
+    from eufy_sync.cli.app import main
+    from eufy_sync.strava_client import REDIRECT_URI
+
+    def fake_browser(url):
+        state = parse_qs(urlparse(url).query)["state"][0]
+
+        def follow():
+            page = httpx.get(REDIRECT_URI, params={"code": "c", "state": state}, timeout=5)
+            if pages is not None:
+                pages.append(page.text)
+
+        threading.Thread(target=follow, daemon=True).start()
+        return True
+
+    token_resp = MagicMock()
+    token_resp.status_code = 200
+    token_resp.json.return_value = {"expires_at": time.time() + 21600, **token_body}
+
+    with patch("sys.argv", ["eufy-sync", "--config", str(config_path), "--setup-strava"]), \
+         patch("builtins.input", side_effect=[client_id, client_secret]), \
+         patch("eufy_sync.strava_client.webbrowser.open", side_effect=fake_browser), \
+         patch("eufy_sync.strava_client.httpx.post", return_value=token_resp):
+        try:
+            main()
+        except SystemExit as e:
+            return e.code
+    return 0
+
+
+_REJECTED_GRANT = {"access_token": "b-access", "refresh_token": "b-refresh", "scope": "read"}
+
+
+def test_setup_strava_rejected_grant_keeps_the_existing_connection(tmp_path, capsys):
+    from eufy_sync.credentials import get_password, get_token, store_password, store_token
+
+    config_path = tmp_path / "config.yaml"
+    config = {"users": [{
+        "name": "default",
+        "eufy": {"email": "e@example.com"},
+        "strava": {"client_id": "app-a"},
+    }]}
+    _write_config(config_path, config)
+    store_password("default:strava", "secret-a")
+    a_tokens = {"access_token": "a-access", "refresh_token": "a-refresh", "expires_at": 1}
+    store_token("strava", a_tokens)
+
+    pages: list[str] = []
+    code = _run_setup_strava_cli(config_path, "app-b", "secret-b", _REJECTED_GRANT, pages)
+
+    assert code == 1
+    # The page is sent before the permission check, so it must not say success.
+    assert pages and "successful" not in pages[0].lower()
+    assert "Return to the terminal to finish Strava setup" in pages[0]
+    assert yaml.safe_load(config_path.read_text()) == config
+    assert get_password("default:strava") == "secret-a"
+    assert get_token("strava") == a_tokens
+    out = capsys.readouterr().out
+    assert "profile" in out
+    assert "not changed" in out
+
+
+def test_setup_strava_rejected_first_grant_leaves_strava_unconfigured(tmp_path):
+    from eufy_sync.credentials import get_password, get_token
+
+    config_path = tmp_path / "config.yaml"
+    config = {"users": [{"name": "default", "eufy": {"email": "e@example.com"}}]}
+    _write_config(config_path, config)
+
+    code = _run_setup_strava_cli(config_path, "app-b", "secret-b", _REJECTED_GRANT)
+
+    assert code == 1
+    assert yaml.safe_load(config_path.read_text()) == config
+    assert get_password("default:strava") is None
+    assert get_token("strava") is None
+
+
+def test_setup_strava_granted_replaces_the_connection(tmp_path):
+    from eufy_sync.credentials import get_password, get_token, store_password, store_token
+
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, {"users": [{
+        "name": "default",
+        "eufy": {"email": "e@example.com"},
+        "strava": {"client_id": "app-a"},
+    }]})
+    store_password("default:strava", "secret-a")
+    store_token("strava", {"access_token": "a", "refresh_token": "a", "expires_at": 1})
+
+    code = _run_setup_strava_cli(config_path, "app-b", "secret-b", {
+        "access_token": "b-access", "refresh_token": "b-refresh",
+        "scope": "profile:write profile:read_all",
+    })
+
+    assert code == 0
+    assert yaml.safe_load(config_path.read_text())["users"][0]["strava"] == {"client_id": "app-b"}
+    assert get_password("default:strava") == "secret-b"
+    assert get_token("strava")["refresh_token"] == "b-refresh"
+

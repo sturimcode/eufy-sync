@@ -134,8 +134,10 @@ def authorize_strava(config: StravaConfig) -> dict:
                 self.send_header("Content-Type", "text/html")
                 self.end_headers()
                 self.wfile.write(
-                    b"<html><body><h2>Authorization successful!</h2>"
-                    b"<p>You can close this tab and return to the terminal.</p>"
+                    # The token exchange and permission check run after this
+                    # page is sent, so it must not claim success yet.
+                    b"<html><body><h2>Strava responded.</h2>"
+                    b"<p>Return to the terminal to finish Strava setup.</p>"
                     b"</body></html>"
                 )
             elif "error" in query:
