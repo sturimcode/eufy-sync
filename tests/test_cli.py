@@ -1933,6 +1933,8 @@ def _run_setup_strava_cli(config_path, client_id, client_secret, token_body, pag
     from eufy_sync.cli.app import main
     from eufy_sync.strava_client import REDIRECT_URI
 
+    browsers: list[threading.Thread] = []
+
     def fake_browser(url):
         state = parse_qs(urlparse(url).query)["state"][0]
 
@@ -1941,7 +1943,9 @@ def _run_setup_strava_cli(config_path, client_id, client_secret, token_body, pag
             if pages is not None:
                 pages.append(page.text)
 
-        threading.Thread(target=follow, daemon=True).start()
+        browser = threading.Thread(target=follow, daemon=True)
+        browsers.append(browser)
+        browser.start()
         return True
 
     token_resp = MagicMock()
@@ -1954,9 +1958,13 @@ def _run_setup_strava_cli(config_path, client_id, client_secret, token_body, pag
          patch("eufy_sync.strava_client.httpx.post", return_value=token_resp):
         try:
             main()
+            code = 0
         except SystemExit as e:
-            return e.code
-    return 0
+            code = e.code
+    # Setup can finish before the browser thread has read the page.
+    for browser in browsers:
+        browser.join(timeout=5)
+    return code
 
 
 _REJECTED_GRANT = {"access_token": "b-access", "refresh_token": "b-refresh", "scope": "read"}
