@@ -19,6 +19,7 @@ def test_parse_record_basic():
             "weight": 862,  # 0.1 kg units -> 86.2 kg
             "body_fat": 18.5,
             "muscle_mass": 45.2,
+            "skeletal_muscle_mass": 32.6,
             "water": 55.3,
             "bone_mass": 3.2,
             "bmr": 1650,
@@ -33,6 +34,8 @@ def test_parse_record_basic():
     assert m.measurement_id == "abc123_1711900000"
     assert m.customer_id == "abc123"
     assert m.body_fat_pct == 18.5
+    assert m.muscle_mass_kg == 45.2
+    assert m.skeletal_muscle_mass_kg == 32.6
     assert m.metabolic_age == 28
     assert m.timestamp == datetime(2024, 3, 31, 15, 46, 40, tzinfo=timezone.utc)
 

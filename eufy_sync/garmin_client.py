@@ -313,7 +313,7 @@ class GarminClient:
     def _watch_responses(self, garmin) -> None:
         """Hook the library's API session so a failed call's response can be
         inspected after the library has raised without it. _api_session is
-        private but present in every release we allow (0.3.10 onward); without
+        private but present in every release we allow. Without
         it the hook is skipped and every 403 counts as ambiguous."""
         sess = getattr(getattr(garmin, "client", None), "_api_session", None)
         hooks = getattr(sess, "hooks", None)

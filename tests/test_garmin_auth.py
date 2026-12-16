@@ -5,15 +5,27 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+from garminconnect import (
+    Garmin,
+    GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
+    GarminConnectTooManyRequestsError,
+)
+from requests import HTTPError
+from requests.exceptions import ConnectTimeout
 
 from eufy_sync.garmin_auth import GarminAuth
 from eufy_sync.sync import PermanentSyncError
 
 BLOB = {"di_token": "tok", "di_refresh_token": "rtok", "di_client_id": "cid"}
+_LIBRARY_LOGIN = Garmin.login
 
 
 def _auth():
-    return GarminAuth("test@example.com", "pw")
+    from eufy_sync.credentials import CRED_FILE
+
+    # conftest redirects CRED_FILE into tmp_path.
+    return GarminAuth("test@example.com", "pw", session_path=CRED_FILE.with_name("session.json"))
 
 
 def test_login_restores_saved_blob_without_fresh_login(monkeypatch):
@@ -211,12 +223,12 @@ def test_login_curl_cffi_success_skips_browser(monkeypatch):
     assert result is fake
 
 
-def test_login_falls_back_to_browser_when_curl_cffi_fails(monkeypatch):
-    from garminconnect import GarminConnectTooManyRequestsError
+def test_login_falls_back_to_browser_when_sso_is_rate_limited(monkeypatch):
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     monkeypatch.setattr(auth, "_save_token", lambda g: None)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectTooManyRequestsError("429")
     monkeypatch.setattr("eufy_sync.garmin_auth._ensure_chromium", lambda: None)
     monkeypatch.setattr("eufy_sync.garmin_auth.browser_login", lambda e, p: "ticket")
@@ -233,10 +245,10 @@ def test_login_falls_back_to_browser_when_curl_cffi_fails(monkeypatch):
 def test_login_bad_credentials_skips_browser_and_names_fix(monkeypatch):
     # Definitively rejected credentials must not open the browser fallback:
     # it would autofill the same bad password and fail minutes later.
-    from garminconnect import GarminConnectAuthenticationError
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectAuthenticationError("bad")
     browser_calls = []
     monkeypatch.setattr("eufy_sync.garmin_auth.browser_login",
@@ -288,9 +300,7 @@ def test_mfa_prompt_returns_stripped_code(monkeypatch):
 
 
 def test_mfa_prompt_cancels_when_nobody_answers(monkeypatch):
-    """An MFA prompt left unanswered used to hold the process open for as long
-    as the window stayed on screen. Cancelling routes it into the existing
-    "the stored password is likely wrong" advice instead."""
+    """An unattended MFA prompt must time out and release the sync lock."""
     from eufy_sync.garmin_auth import GarminLoginCancelled, _mfa_prompt
     monkeypatch.setattr("eufy_sync.garmin_auth.input_with_timeout",
                         lambda *args: None)
@@ -300,12 +310,111 @@ def test_mfa_prompt_cancels_when_nobody_answers(monkeypatch):
 
 
 def _fail_on_browser(monkeypatch):
-    """Make either half of the browser fallback fail the test outright. A hidden
-    scheduled run must never put a Chromium window on screen."""
+    """Fail the test if it reaches Chromium installation or browser login."""
     def _opened(*args):
-        raise AssertionError("browser fallback opened in a headless run")
+        raise AssertionError("unexpected Garmin browser fallback")
     monkeypatch.setattr("eufy_sync.garmin_auth._ensure_chromium", _opened)
     monkeypatch.setattr("eufy_sync.garmin_auth.browser_login", _opened)
+
+
+@pytest.fixture
+def library_garmin(monkeypatch):
+    """Run the real login wrapper with SSO and API calls mocked."""
+    monkeypatch.setattr("garminconnect.api.base.time", MagicMock())
+    _fail_on_browser(monkeypatch)
+
+    garmin = Garmin("test@example.com", "pw")
+    # conftest blocks Garmin.login globally. Restore it only on this instance.
+    monkeypatch.setattr(garmin, "login", _LIBRARY_LOGIN.__get__(garmin))
+    garmin.client.login = MagicMock(side_effect=AssertionError("unexpected Garmin SSO call"))
+    garmin.client.connectapi = MagicMock(side_effect=AssertionError("unexpected Garmin API call"))
+
+    def make_garmin(email, password, *, prompt_mfa):
+        garmin.prompt_mfa = prompt_mfa
+        return garmin
+
+    monkeypatch.setattr("eufy_sync.garmin_auth.Garmin", make_garmin)
+    return garmin
+
+
+def test_reauth_cannot_import_another_tools_session(monkeypatch, library_garmin):
+    _store_old_token()
+    monkeypatch.setenv("GARMINTOKENS", json.dumps({"di_token": "other-account"}))
+    library_garmin.client.connectapi.side_effect = [{"displayName": "other"}, {"userData": {}}]
+    with pytest.raises(PermanentSyncError, match="GARMINTOKENS") as exc:
+        _auth().force_reauth()
+    assert "other-account" not in str(exc.value)
+    library_garmin.client.connectapi.assert_not_called()
+    assert _stored_token() == BLOB
+
+
+@pytest.mark.parametrize("reauth", ["force_reauth", "silent_reauth"])
+@pytest.mark.parametrize(
+    ("endpoint", "status", "error_type"),
+    [
+        ("socialProfile", None, GarminConnectConnectionError),
+        ("socialProfile", 503, GarminConnectConnectionError),
+        ("socialProfile", 429, GarminConnectTooManyRequestsError),
+        ("user-settings", 403, GarminConnectAuthenticationError),
+    ],
+    ids=["profile-timeout", "profile-503", "profile-429", "settings-token-rejected"],
+)
+def test_reauth_propagates_profile_fetch_errors(
+    monkeypatch, library_garmin, reauth, endpoint, status, error_type,
+):
+    _store_old_token()
+    prompt = MagicMock(return_value="")
+    monkeypatch.setattr("eufy_sync.garmin_auth.input_with_timeout", prompt)
+
+    def log_in(email, password, *, prompt_mfa):
+        library_garmin.client.loads(json.dumps(NEW_BLOB))
+        return None, None
+
+    def fetch(path):
+        if not path.endswith(endpoint):
+            return {"displayName": "test-profile"}
+        if status is None:
+            raise ConnectTimeout("Connection timed out")
+        raise HTTPError(response=MagicMock(status_code=status))
+
+    library_garmin.client.login.side_effect = log_in
+    library_garmin.client.connectapi.side_effect = fetch
+
+    with pytest.raises(error_type) as exc_info:
+        getattr(_auth(), reauth)()
+
+    assert "--update-password" not in str(exc_info.value)
+    if status != 403:
+        assert "Try again later" in str(exc_info.value)
+    library_garmin.client.login.assert_called_once()
+    prompt.assert_not_called()
+    if status == 429:
+        library_garmin.client.connectapi.assert_called_once_with("/userprofile-service/socialProfile")
+    assert _stored_token() == BLOB
+
+
+@pytest.mark.parametrize(
+    ("reauth", "message", "prompt_count"),
+    [("force_reauth", "Garmin login cancelled", 1), ("silent_reauth", "--reauth garmin", 0)],
+)
+def test_reauth_handles_mfa_cancellation_through_library_login(
+    monkeypatch, library_garmin, reauth, message, prompt_count,
+):
+    _store_old_token()
+    prompt = MagicMock(return_value="")
+    monkeypatch.setattr("eufy_sync.garmin_auth.input_with_timeout", prompt)
+
+    def request_mfa(email, password, *, prompt_mfa):
+        prompt_mfa()
+
+    library_garmin.client.login.side_effect = request_mfa
+
+    with pytest.raises(PermanentSyncError, match=message):
+        getattr(_auth(), reauth)()
+
+    assert prompt.call_count == prompt_count
+    library_garmin.client.connectapi.assert_not_called()
+    assert _stored_token() == BLOB
 
 
 def test_login_headless_never_opens_browser(monkeypatch):
@@ -336,11 +445,11 @@ def test_login_headless_mfa_demand_names_reauth(monkeypatch):
 
 
 def test_login_headless_bad_credentials_names_update_password(monkeypatch):
-    from garminconnect import GarminConnectAuthenticationError
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     _fail_on_browser(monkeypatch)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectAuthenticationError("bad")
     with patch("eufy_sync.garmin_auth.Garmin", return_value=fake):
         with pytest.raises(PermanentSyncError) as exc_info:
@@ -355,11 +464,11 @@ def test_login_headless_bad_credentials_names_update_password(monkeypatch):
 def test_login_headless_rate_limit_keeps_its_type(monkeypatch):
     # sync._is_permanent and the quiet-429 handling both switch on the type, so
     # a 429 must not come back wrapped in a PermanentSyncError.
-    from garminconnect import GarminConnectTooManyRequestsError
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     _fail_on_browser(monkeypatch)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectTooManyRequestsError("429")
     with patch("eufy_sync.garmin_auth.Garmin", return_value=fake):
         with pytest.raises(GarminConnectTooManyRequestsError):
@@ -414,11 +523,11 @@ def test_silent_reauth_mfa_demand_names_reauth(monkeypatch):
     assert "--reauth garmin" in str(exc_info.value)
 
 
-def test_force_reauth_falls_back_to_browser(monkeypatch):
-    from garminconnect import GarminConnectTooManyRequestsError
+def test_force_reauth_falls_back_to_browser_when_sso_is_rate_limited(monkeypatch):
     auth = _auth()
     monkeypatch.setattr(auth, "_save_token", lambda g: None)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectTooManyRequestsError("429")
     monkeypatch.setattr("eufy_sync.garmin_auth._ensure_chromium", lambda: None)
     monkeypatch.setattr("eufy_sync.garmin_auth.browser_login", lambda e, p: "ticket")
@@ -498,11 +607,11 @@ def test_interactive_login_network_blip_does_not_open_browser(monkeypatch):
     # fallback: a Chromium download and a window, when retrying the same
     # login a moment later is the right move. The error must leave as it
     # arrived, so the caller's transient-network classification still works.
-    from garminconnect import GarminConnectConnectionError
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     _fail_on_browser(monkeypatch)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectConnectionError(
         "Connection error: [Errno 8] nodename nor servname provided, or not known"
     )
@@ -514,11 +623,11 @@ def test_interactive_login_network_blip_does_not_open_browser(monkeypatch):
 def test_interactive_login_non_network_failure_still_opens_browser(monkeypatch):
     # The fallback exists for logins the direct path cannot complete (a
     # Cloudflare block reads as a 403 connection error); those keep it.
-    from garminconnect import GarminConnectConnectionError
     auth = _auth()
     monkeypatch.setattr(auth, "_load_token", lambda: None)
     monkeypatch.setattr(auth, "_save_token", lambda g: None)
     fake = MagicMock()
+    fake.client.is_authenticated = False
     fake.login.side_effect = GarminConnectConnectionError("Login failed: 403 Forbidden")
     monkeypatch.setattr("eufy_sync.garmin_auth._ensure_chromium", lambda: None)
     monkeypatch.setattr("eufy_sync.garmin_auth.browser_login", lambda e, p: "ticket")

@@ -41,6 +41,7 @@ def test_upload_maps_fields_to_add_body_composition():
     assert kwargs["weight"] == 86.2
     assert kwargs["timestamp"] == "2026-06-10T08:00:00+00:00"
     assert kwargs["percent_fat"] == 18.5
+    assert kwargs["muscle_mass"] == 45.2
     assert kwargs["visceral_fat_rating"] == 8.0
     assert kwargs["basal_met"] == 1650
     assert kwargs["bmi"] == 23.1

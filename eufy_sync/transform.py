@@ -13,7 +13,7 @@ class GarminBodyComposition:
     percent_hydration: float | None = None
     visceral_fat_rating: float | None = None
     bone_mass: float | None = None  # kg
-    muscle_mass: float | None = None  # kg
+    muscle_mass: float | None = None  # Skeletal muscle mass in kg
     basal_met: float | None = None  # kcal/day
     metabolic_age: float | None = None
     bmi: float | None = None
@@ -46,21 +46,21 @@ def transform(measurement: EufyMeasurement) -> GarminBodyComposition | None:
     # 0.1 resolution because the encoder truncates rather than rounds.
     bmi = _clamp_or_none(measurement.bmi, 10.0, 70.0)
 
+    # Garmin displays the FIT muscle_mass field as skeletal muscle. Some
+    # scales supply only total muscle, and Eufy also uses zero for missing data.
+    skeletal = measurement.skeletal_muscle_mass_kg
+    if type(skeletal) not in (int, float) or not 0 < skeletal < measurement.weight_kg:
+        skeletal = None
+
     return GarminBodyComposition(
-        # Before garminconnect 0.3.17 (PR #438), add_body_composition encoded
-        # the FIT timestamp with mktime(timetuple()), which reads the
-        # wall-clock fields as LOCAL time and ignores the offset. We still
-        # support 0.3.10+, so convert the UTC-aware timestamp to local time
-        # first (same instant, local wall-clock fields); otherwise older
-        # versions shift the upload by the machine's UTC offset. Newer
-        # versions handle the offset and get the same instant either way.
+        # Preserve the instant and include the local offset in the FIT input.
         timestamp=measurement.timestamp.astimezone().isoformat(),
         weight=measurement.weight_kg,
         percent_fat=_clamp_or_none(measurement.body_fat_pct, 3.0, 60.0),
         percent_hydration=_clamp_or_none(measurement.water_pct, 20.0, 80.0),
         visceral_fat_rating=_clamp_or_none(measurement.visceral_fat_level, 1.0, 59.0),
         bone_mass=_clamp_or_none(measurement.bone_mass_kg, 0.5, 10.0),
-        muscle_mass=_clamp_or_none(measurement.muscle_mass_kg, 10.0, 120.0),
+        muscle_mass=skeletal,
         basal_met=_clamp_or_none(measurement.bmr_kcal, 500, 5000),
         metabolic_age=_clamp_or_none(measurement.metabolic_age, 10, 120),
         bmi=round(bmi, 1) if bmi is not None else None,

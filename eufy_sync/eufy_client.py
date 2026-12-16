@@ -51,7 +51,7 @@ class EufyMeasurement:
     timestamp: datetime
     weight_kg: float
     body_fat_pct: float | None = None
-    muscle_mass_kg: float | None = None
+    muscle_mass_kg: float | None = None  # Total muscle mass
     water_pct: float | None = None
     bone_mass_kg: float | None = None
     bmr_kcal: int | None = None
@@ -62,6 +62,8 @@ class EufyMeasurement:
     # weight but no body composition. sync upgrades these in Garmin when the
     # processed record for the same weigh-in shows up later (issue #48).
     weight_only: bool = False
+    # Appended for positional callers. Older pending upgrades lack this key.
+    skeletal_muscle_mass_kg: float | None = None
 
 
 @dataclass
@@ -516,6 +518,7 @@ class EufyClient:
             weight_kg=weight_kg,
             body_fat_pct=scale_data.get("body_fat"),
             muscle_mass_kg=scale_data.get("muscle_mass"),
+            skeletal_muscle_mass_kg=scale_data.get("skeletal_muscle_mass"),
             water_pct=scale_data.get("water"),
             bone_mass_kg=scale_data.get("bone_mass"),
             bmr_kcal=scale_data.get("bmr"),
