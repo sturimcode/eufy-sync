@@ -21,7 +21,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
@@ -30,3 +30,31 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e . && pip install pytest
       - run: pytest tests/ -v
+
+  # GitHub can cancel a Mac job before a runner becomes available. Request
+  # one machine and run the same four suites in separate environments.
+  macos:
+    runs-on: macos-latest
+    env:
+      PYTHON_VERSIONS: |
+        3.12
+        3.13
+        3.14
+        3.15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSIONS }}
+      - name: Test each Python version
+        shell: bash
+        run: |
+          set -eu
+          for version in ${PYTHON_VERSIONS:?}; do
+            echo "::group::Python $version"
+            env_dir="$RUNNER_TEMP/venv-$version"
+            "python$version" -m venv "$env_dir"
+            "$env_dir/bin/python" -m pip install -e . pytest
+            "$env_dir/bin/python" -m pytest tests/ -v
+            echo "::endgroup::"
+          done
