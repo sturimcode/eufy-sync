@@ -836,6 +836,7 @@ def _full_measurement(weight_kg: float, dt: datetime, measurement_id: str | None
         weight_kg=weight_kg,
         body_fat_pct=18.5,
         muscle_mass_kg=45.0,
+        skeletal_muscle_mass_kg=31.5,
     )
 
 
@@ -994,6 +995,7 @@ def test_failed_upgrade_survives_restart_and_eufy_outage(tmp_path: Path):
     strava.update_weight.assert_not_called()
     assert errors == {"eufy": "network is unreachable"}
     assert garmin.upload_body_composition.call_args.args[0].percent_fat == 18.5
+    assert garmin.upload_body_composition.call_args.args[0].muscle_mass == 31.5
     assert state.get_pending_upgrades(user.name) == []
     assert state.weight_only_syncs_on_date(user.name, "garmin", dt.astimezone().date()) == []
     state.close()
@@ -1010,6 +1012,7 @@ def test_uploaded_replacement_finishes_bookkeeping_after_a_crash(tmp_path: Path)
     state.record_sync(user.name, raw.measurement_id, raw.timestamp.isoformat(),
                       raw.weight_kg, dt.isoformat(), target="garmin", weight_only=True)
     payload = asdict(full)
+    del payload["skeletal_muscle_mass_kg"]  # Saved by 1.15.4 before the restart.
     payload["timestamp"] = full.timestamp.isoformat()
     state.save_pending_upgrade(user.name, raw.measurement_id, payload)
     state.record_sync(user.name, full.measurement_id, full.timestamp.isoformat(),

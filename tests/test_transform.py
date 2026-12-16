@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from eufy_sync.eufy_client import EufyMeasurement
 from eufy_sync.transform import MAX_WEIGHT_KG, MIN_WEIGHT_KG, transform
 
@@ -33,11 +35,24 @@ def test_basic_transform():
     assert result.percent_hydration == 55.3
     assert result.visceral_fat_rating == 8.0
     assert result.bone_mass == 3.2
-    assert result.muscle_mass == 45.2
+    assert result.muscle_mass is None  # Only total muscle mass is available.
     assert result.basal_met == 1650
     assert result.metabolic_age == 28
     # Garmin does not calculate BMI for uploads, so Eufy's figure is sent.
     assert result.bmi == 23.1
+
+
+def test_garmin_gets_skeletal_muscle_mass_in_kg():
+    result = transform(_make_measurement(skeletal_muscle_mass_kg=32.6))
+    assert result.muscle_mass == 32.6
+
+
+@pytest.mark.parametrize("bad", [0, -1, 90, True, "unknown", float("nan")])
+def test_invalid_skeletal_mass_does_not_substitute_total_or_drop_weight(bad):
+    result = transform(_make_measurement(skeletal_muscle_mass_kg=bad))
+    assert result.muscle_mass is None
+    assert result.weight == 86.2
+    assert result.percent_fat == 18.5
 
 
 def test_timestamp_is_iso():

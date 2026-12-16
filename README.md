@@ -14,9 +14,13 @@ Syncs body composition from a Eufy smart scale to Garmin Connect, plus current w
 
 | Target | What syncs |
 |--------|------------|
-| Garmin Connect | Full body composition: weight, BMI, body fat, muscle mass, bone mass, hydration, BMR, visceral fat, metabolic age |
+| Garmin Connect | Weight, BMI, body fat, skeletal muscle mass when available, bone mass, hydration, BMR, visceral fat, and metabolic age |
 | Strava | Current weight |
 | Zwift (experimental, opt-in) | Current weight, verified after saving |
+
+Starting in 1.15.5, eufy-sync sends skeletal muscle mass to Garmin Connect only when Eufy returns it. After you upgrade, the value in your Garmin Connect chart may drop or disappear because older uploads used total muscle mass and some scales do not return skeletal muscle mass. The upgrade leaves older uploads as they are.
+
+eufy-sync syncs one Eufy profile per installation. If several people share one Eufy scale and need separate Garmin Connect accounts, use [HomeVitals](https://github.com/smithbuilt/homevitals), Christopher's independently maintained fork.
 
 ## Install
 

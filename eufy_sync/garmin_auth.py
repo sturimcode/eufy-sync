@@ -7,8 +7,8 @@ the end of every run, because the library's own refresh can hand back a new
 refresh token that otherwise dies with the process.
 
 A scheduled run that finds no usable blob logs in again from the stored
-password on its own. It only gives up when Garmin demands an MFA code or
-rejects the password - the two cases a person has to be present for.
+password on its own. It reports when Garmin demands an MFA code or rejects
+the password so the user can recover interactively.
 """
 from __future__ import annotations
 
@@ -20,7 +20,12 @@ import sys
 from pathlib import Path
 
 import httpx
-from garminconnect import Garmin, GarminConnectAuthenticationError
+from garminconnect import (
+    Garmin,
+    GarminConnectAuthenticationError,
+    GarminConnectConnectionError,
+    GarminConnectTooManyRequestsError,
+)
 
 from eufy_sync.install import BROWSER_EXTRA, install_command
 from eufy_sync.network import is_transient_network_error
@@ -226,8 +231,8 @@ def _ensure_chromium() -> None:
             ) from None
 
 
-class GarminLoginCancelled(Exception):
-    """The user backed out of the interactive login (empty MFA code or Ctrl+C)."""
+class GarminLoginCancelled(GarminConnectAuthenticationError):
+    """The MFA callback stopped login. Garmin.login preserves auth exceptions."""
 
 
 def _mfa_prompt() -> str:
@@ -272,10 +277,9 @@ class GarminAuth:
     def login(self, interactive: bool = True) -> Garmin:
         """Return an authenticated Garmin client.
 
-        Restores the saved token blob if present. With no usable blob an
-        interactive run does a fresh login, prompting for MFA and falling back
-        to the browser; a scheduled one logs in from the stored password
-        without prompting anyone.
+        Restores the saved token blob if present. A fresh interactive login
+        can prompt for MFA or open the browser if Garmin blocks direct SSO.
+        A scheduled run logs in from the stored password without prompting.
         """
         garmin = Garmin(
             self.email,
@@ -293,10 +297,7 @@ class GarminAuth:
             except Exception as e:
                 logger.warning("Saved Garmin token unusable (%s); re-logging in", e)
 
-        if interactive:
-            self._fresh_login(garmin)
-        else:
-            self._silent_login(garmin)
+        self._fresh_login(garmin, interactive=interactive)
         self._save_token(garmin)
         logger.info("Authenticated to Garmin as %s", self.email)
         return garmin
@@ -309,7 +310,7 @@ class GarminAuth:
         password, a passing Garmin or Cloudflare error) leaves the old token
         where it was, since that session may still be good."""
         garmin = Garmin(self.email, self.password, prompt_mfa=_mfa_prompt)
-        self._fresh_login(garmin)
+        self._fresh_login(garmin, interactive=True)
         self._save_token(garmin)
         logger.info("Re-authenticated to Garmin as %s", self.email)
         return garmin
@@ -323,68 +324,46 @@ class GarminAuth:
         that only looked like a dead session would otherwise cost an MFA user
         a working session and force an interactive --reauth."""
         garmin = Garmin(self.email, self.password, prompt_mfa=_headless_mfa_prompt)
-        self._silent_login(garmin)
+        self._fresh_login(garmin, interactive=False)
         self._save_token(garmin)
         logger.info("Re-authenticated to Garmin as %s without prompting", self.email)
         return garmin
 
-    def _fresh_login(self, garmin: Garmin) -> None:
-        """Try the browser-free login; fall back to the browser on any failure.
-
-        Three failures skip the fallback: a cancelled MFA prompt (the user
-        chose to stop), definitively rejected credentials (the browser would
-        autofill the same bad password and fail minutes later), and a passing
-        network failure (a retry fixes that; a browser does not)."""
+    def _fresh_login(self, garmin: Garmin, *, interactive: bool) -> None:
+        """Log in from credentials, with an interactive fallback for SSO blocks."""
         from eufy_sync.sync import PermanentSyncError
+
         try:
             garmin.login()
             return
         except GarminLoginCancelled as e:
-            raise PermanentSyncError(
-                "Garmin login cancelled. If the MFA email never arrived, the "
-                "stored password is likely wrong; run: eufy-sync --update-password"
-            ) from e
-        except GarminConnectAuthenticationError as e:
-            raise PermanentSyncError(
-                "Garmin rejected the email or password. Run: eufy-sync --update-password"
-            ) from e
-        except Exception as e:
-            if is_transient_network_error(str(e)):
-                # The network was not there. A browser cannot fix that, and
-                # opening one here meant a Chromium download and a window on
-                # a Wi-Fi blip. Leave the error as it arrived so the caller
-                # still recognizes it as transient.
-                raise
-            logger.warning(
-                "Browser-free Garmin login failed (%s); opening browser fallback", e
-            )
-        self._browser_fallback(garmin)
-
-    def _silent_login(self, garmin: Garmin) -> None:
-        """Log in from the stored password with nobody present.
-
-        A password login normally needs no input at all, so a scheduled run can
-        replace a dead session by itself instead of nagging for --reauth. The
-        browser fallback is deliberately absent: a hidden run must not put a
-        Chromium window on screen with no one expecting it.
-
-        Only two failures get translated, and both name the command that fixes
-        them. Everything else leaves as it arrived, on purpose: a
-        GarminConnectTooManyRequestsError has to keep its type for
-        sync._is_permanent, and upstream classifies transient network trouble by
-        the message text. Nothing here may grow a catch-all."""
-        from eufy_sync.sync import PermanentSyncError
-        try:
-            garmin.login()
-        except GarminLoginCancelled as e:
+            if interactive:
+                raise PermanentSyncError(
+                    "Garmin login cancelled. If the MFA email never arrived, the "
+                    "stored password is likely wrong; run: eufy-sync --update-password"
+                ) from e
             raise PermanentSyncError(
                 "Garmin wants an MFA code and no one is here to type it. "
                 "Run: eufy-sync --reauth garmin"
             ) from e
-        except GarminConnectAuthenticationError as e:
-            raise PermanentSyncError(
-                "Garmin rejected the email or password. Run: eufy-sync --update-password"
-            ) from e
+        except (
+            GarminConnectAuthenticationError,
+            GarminConnectConnectionError,
+            GarminConnectTooManyRequestsError,
+        ) as e:
+            # Garmin.login installs tokens before fetching profile and settings.
+            # Keep the original error if a token is already in place. In
+            # particular, sync relies on the rate-limit type to stop retries.
+            if garmin.client.is_authenticated:
+                raise
+            if isinstance(e, GarminConnectAuthenticationError):
+                raise PermanentSyncError(
+                    "Garmin rejected the email or password. Run: eufy-sync --update-password"
+                ) from e
+            if not interactive or is_transient_network_error(str(e)):
+                raise
+            logger.warning("Opening browser fallback after direct Garmin login failed (%s)", e)
+        self._browser_fallback(garmin)
 
     def _browser_fallback(self, garmin: Garmin) -> None:
         """Log in via the Playwright browser and inject the tokens into the session."""
