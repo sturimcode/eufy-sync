@@ -1114,6 +1114,24 @@ def test_reauth_confirmation_timeout_keeps_the_current_login(capsys):
     assert "No answer after 5 minutes" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("error_name", [
+    "GarminConnectConnectionError", "GarminConnectTooManyRequestsError", "GarminConnectAuthenticationError",
+])
+def test_reauth_reports_garmin_profile_error_without_traceback(error_name, capsys):
+    import garminconnect
+
+    from eufy_sync.cli.maintenance import _reauth
+
+    config = {"users": [{"garmin": {"email": "g@example.com"}}]}
+    with patch("eufy_sync.garmin_auth.GarminAuth") as auth, \
+         patch("eufy_sync.config._get_password", return_value="pw"):
+        auth.return_value.force_reauth.side_effect = getattr(garminconnect, error_name)("Profile unavailable")
+        with pytest.raises(SystemExit) as exc:
+            _reauth(Path("/nonexistent"), config=config, target="garmin")
+    assert exc.value.code == 1
+    assert "Profile unavailable" in capsys.readouterr().out
+
+
 def test_reauth_confirmation_still_honors_a_typed_yes():
     """The timeout must not have changed what a present user gets: a "y" still
     forces the re-auth the flag asked for."""

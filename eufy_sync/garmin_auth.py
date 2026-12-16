@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -236,8 +237,7 @@ class GarminLoginCancelled(GarminConnectAuthenticationError):
 
 
 def _mfa_prompt() -> str:
-    print("Garmin emailed a security code to your account address.")
-    print("No email after a minute? The stored password is likely wrong; press Enter to cancel.")
+    print("Garmin requests a security code. Enter the code, or press Enter to cancel.")
     try:
         print("Garmin MFA code: ", end="", flush=True)
         answer = input_with_timeout("", PROMPT_TIMEOUT_SECONDS)
@@ -246,10 +246,9 @@ def _mfa_prompt() -> str:
         raise GarminLoginCancelled("cancelled at the MFA prompt") from None
     if answer is None:
         # A login started from a failure toast can be left half-finished. Give
-        # up rather than hold the process open on a read nobody will answer;
-        # the caller turns this into the "run --update-password" advice.
+        # up rather than hold the process open on a read nobody will answer.
         print("")
-        raise GarminLoginCancelled("no MFA code entered within 5 minutes")
+        raise GarminLoginCancelled(f"no MFA code entered within {PROMPT_TIMEOUT_SECONDS // 60} minutes")
     code = answer.strip()
     if not code:
         raise GarminLoginCancelled("no MFA code entered")
@@ -333,14 +332,21 @@ class GarminAuth:
         """Log in from credentials, with an interactive fallback for SSO blocks."""
         from eufy_sync.sync import PermanentSyncError
 
+        # Garmin.login() implicitly reads and can write this external store
+        # even when passed credentials. Never borrow another tool's account.
+        if os.environ.get("GARMINTOKENS"):
+            raise PermanentSyncError(
+                "The GARMINTOKENS environment variable can cause Garmin to use a different account. "
+                "Unset it before signing in with eufy-sync."
+            )
+
         try:
             garmin.login()
             return
         except GarminLoginCancelled as e:
             if interactive:
                 raise PermanentSyncError(
-                    "Garmin login cancelled. If the MFA email never arrived, the "
-                    "stored password is likely wrong; run: eufy-sync --update-password"
+                    "Garmin login cancelled. If your password changed, run eufy-sync --update-password."
                 ) from e
             raise PermanentSyncError(
                 "Garmin wants an MFA code and no one is here to type it. "
@@ -352,9 +358,18 @@ class GarminAuth:
             GarminConnectTooManyRequestsError,
         ) as e:
             # Garmin.login installs tokens before fetching profile and settings.
-            # Keep the original error if a token is already in place. In
-            # particular, sync relies on the rate-limit type to stop retries.
+            # Preserve the error category so a 429 still stops retries.
             if garmin.client.is_authenticated:
+                if isinstance(e, GarminConnectTooManyRequestsError):
+                    raise GarminConnectTooManyRequestsError(
+                        "Garmin issued a login token, but a 429 rate limit prevented your profile "
+                        "or settings from loading. Try again later."
+                    ) from e
+                if isinstance(e, GarminConnectConnectionError):
+                    raise GarminConnectConnectionError(
+                        "Garmin issued a login token, but your profile or settings could not load. "
+                        "Try again later."
+                    ) from e
                 raise
             if isinstance(e, GarminConnectAuthenticationError):
                 raise PermanentSyncError(

@@ -162,11 +162,23 @@ def _reauth(config_path: Path, config: dict | None = None, force: bool = False, 
                         do_garmin = False
 
         if do_garmin:
+            from garminconnect import (
+                GarminConnectAuthenticationError,
+                GarminConnectConnectionError,
+                GarminConnectTooManyRequestsError,
+            )
+
             from eufy_sync.sync import PermanentSyncError
+
             try:
                 auth.force_reauth()
                 print("Done - Garmin tokens saved.")
-            except PermanentSyncError as e:
+            except (
+                PermanentSyncError,
+                GarminConnectAuthenticationError,
+                GarminConnectConnectionError,
+                GarminConnectTooManyRequestsError,
+            ) as e:
                 print(str(e))
                 sys.exit(1)
 

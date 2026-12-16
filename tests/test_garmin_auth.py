@@ -300,9 +300,7 @@ def test_mfa_prompt_returns_stripped_code(monkeypatch):
 
 
 def test_mfa_prompt_cancels_when_nobody_answers(monkeypatch):
-    """An MFA prompt left unanswered used to hold the process open for as long
-    as the window stayed on screen. Cancelling routes it into the existing
-    "the stored password is likely wrong" advice instead."""
+    """An unattended MFA prompt must time out and release the sync lock."""
     from eufy_sync.garmin_auth import GarminLoginCancelled, _mfa_prompt
     monkeypatch.setattr("eufy_sync.garmin_auth.input_with_timeout",
                         lambda *args: None)
@@ -322,7 +320,6 @@ def _fail_on_browser(monkeypatch):
 @pytest.fixture
 def library_garmin(monkeypatch):
     """Run the real login wrapper with SSO and API calls mocked."""
-    monkeypatch.delenv("GARMINTOKENS", raising=False)
     monkeypatch.setattr("garminconnect.api.base.time", MagicMock())
     _fail_on_browser(monkeypatch)
 
@@ -338,6 +335,17 @@ def library_garmin(monkeypatch):
 
     monkeypatch.setattr("eufy_sync.garmin_auth.Garmin", make_garmin)
     return garmin
+
+
+def test_reauth_cannot_import_another_tools_session(monkeypatch, library_garmin):
+    _store_old_token()
+    monkeypatch.setenv("GARMINTOKENS", json.dumps({"di_token": "other-account"}))
+    library_garmin.client.connectapi.side_effect = [{"displayName": "other"}, {"userData": {}}]
+    with pytest.raises(PermanentSyncError, match="GARMINTOKENS") as exc:
+        _auth().force_reauth()
+    assert "other-account" not in str(exc.value)
+    library_garmin.client.connectapi.assert_not_called()
+    assert _stored_token() == BLOB
 
 
 @pytest.mark.parametrize("reauth", ["force_reauth", "silent_reauth"])
@@ -376,6 +384,8 @@ def test_reauth_propagates_profile_fetch_errors(
         getattr(_auth(), reauth)()
 
     assert "--update-password" not in str(exc_info.value)
+    if status != 403:
+        assert "Try again later" in str(exc_info.value)
     library_garmin.client.login.assert_called_once()
     prompt.assert_not_called()
     if status == 429:
